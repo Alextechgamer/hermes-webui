@@ -9,7 +9,14 @@ Architecture
 ────────────
 Each streaming session is tracked independently.  TPS per stream is:
 
-    stream_tps = total_stream_deltas / (last_delta_ts - first_delta_ts)
+    stream_tps = window_deltas / (last_delta_ts - window_start_ts)
+
+The measurement window starts at the first output delta.  A stream that goes
+quiet for longer than _STALE_SECS (e.g. a long tool call) is idle: it is left
+out of the global tps, and its window restarts on the next delta so the pause
+does not dilute the resumed reading.  A session is only removed by
+end_session(), which the streaming worker always calls in its outer finally;
+dropping it earlier would silently discard every later delta and the TTFT.
 
 The global tps is the average of all currently active streams' TPS values.
 This correctly represents the system's real-time capacity regardless of how
@@ -57,8 +64,9 @@ _STALE_SECS = 60.0    # consider a session inactive after this
 class _SessionMeter:
     output_tokens: int = 0
     reasoning_tokens: int = 0
-    first_token_ts: float = 0.0   # time.monotonic() of first token received
+    first_token_ts: float = 0.0   # time.monotonic() of first token in the current window
     last_token_ts: float = 0.0    # time.monotonic() of last token received
+    window_base_tokens: int = 0   # total_tokens() when the current window started
     pending_started_at: float | None = None
     ttft_ms: int | None = None
 
@@ -68,7 +76,21 @@ class _SessionMeter:
     def tps(self) -> float | None:
         if self.first_token_ts == 0.0 or self.last_token_ts <= self.first_token_ts:
             return None
-        return self.total_tokens() / (self.last_token_ts - self.first_token_ts)
+        return (self.total_tokens() - self.window_base_tokens) / (self.last_token_ts - self.first_token_ts)
+
+    def is_idle(self, now: float) -> bool:
+        return self.first_token_ts > 0 and (now - self.last_token_ts) > _STALE_SECS
+
+    def mark_output(self, now: float) -> None:
+        """Advance the window for a new delta (call BEFORE updating counts)."""
+        if self.first_token_ts == 0.0:
+            self.first_token_ts = now
+        elif self.is_idle(now):
+            # Resumed after an idle gap: restart the measurement window so
+            # the pause isn't counted as slow throughput.
+            self.first_token_ts = now
+            self.window_base_tokens = self.total_tokens()
+        self.last_token_ts = now
 
 
 class GlobalMeter:
@@ -130,9 +152,7 @@ class GlobalMeter:
             s = self._sessions.get(stream_id)
             if s is None:
                 return
-            if s.first_token_ts == 0.0:
-                s.first_token_ts = now
-            s.last_token_ts = now
+            s.mark_output(now)
             s.output_tokens = running_output_tokens
             if s.ttft_ms is None and s.pending_started_at is not None:
                 s.ttft_ms = max(0, round((time.time() - s.pending_started_at) * 1000))
@@ -143,9 +163,7 @@ class GlobalMeter:
             s = self._sessions.get(stream_id)
             if s is None:
                 return
-            if s.first_token_ts == 0.0:
-                s.first_token_ts = now
-            s.last_token_ts = now
+            s.mark_output(now)
             s.reasoning_tokens = running_reasoning_tokens
 
     def end_session(self, stream_id: str, final_output_tokens: int, input_tokens: int = 0) -> None:
@@ -160,22 +178,20 @@ class GlobalMeter:
     def get_stats(self, stream_id: str | None = None) -> dict:
         now = time.monotonic()
         with self._lock:
-            # Prune stale sessions
-            stale = [
-                sid for sid, s in self._sessions.items()
-                if s.first_token_ts > 0 and (now - s.last_token_ts) > _STALE_SECS
-            ]
-            for sid in stale:
-                self._sessions.pop(sid, None)
-
-            # Reset window if everything went stale
+            # Sessions are NOT pruned here: an idle stream (e.g. one waiting on
+            # a long tool call) is still open and will resume output; removing
+            # it made record_token()/record_reasoning() ignore every later
+            # delta and lost its TTFT. end_session() owns removal.
             if not self._sessions:
                 self._window_start = now
 
-            # Compute global tps: average only streams with a real reading.  The
-            # UI hides TPS entirely when this is unavailable instead of showing
-            # placeholder/estimated values.
-            active = [s for s in self._sessions.values() if s.first_token_ts > 0]
+            # Compute global tps: average only non-idle streams with a real
+            # reading.  The UI hides TPS entirely when this is unavailable
+            # instead of showing placeholder/estimated values.
+            active = [
+                s for s in self._sessions.values()
+                if s.first_token_ts > 0 and not s.is_idle(now)
+            ]
             active_tps = [v for s in active for v in [s.tps()] if v is not None and v > 0]
             if active_tps:
                 global_tps = sum(active_tps) / len(active_tps)
