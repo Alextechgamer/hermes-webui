@@ -22,7 +22,11 @@ from urllib.parse import parse_qs, unquote
 from api.helpers import bad, j
 from api.workspace import resolve_trusted_workspace
 
-BOARD_COLUMNS = ["triage", "todo", "ready", "running", "blocked", "done"]
+# Mirrors hermes-agent's kanban_db.VALID_STATUSES (minus "archived", which is
+# a filter toggle) and the agent dashboard plugin's column order. A status the
+# agent writes but this list omits would make tasks vanish from the board, so
+# _board_payload also renders any unrecognised status in a fallback column.
+BOARD_COLUMNS = ["triage", "todo", "scheduled", "ready", "running", "blocked", "review", "done"]
 _TASK_PREFIX = "/api/kanban/tasks/"
 
 
@@ -234,6 +238,19 @@ def _board_payload(parsed):
             {"name": name, "tasks": [row(task) for task in tasks if task.status == name]}
             for name in BOARD_COLUMNS
         ]
+        # Never drop a task because its status is unfamiliar (e.g. a status a
+        # newer hermes-agent introduced): surface it in its own column so it
+        # stays visible instead of looking lost.
+        unknown = sorted({
+            task.status for task in tasks
+            if task.status not in BOARD_COLUMNS and task.status != "archived"
+        }, key=str)
+        for name in unknown:
+            columns.append({
+                "name": name,
+                "tasks": [row(task) for task in tasks if task.status == name],
+                "fallback": True,
+            })
         if include_archived:
             columns.append({
                 "name": "archived",
@@ -400,7 +417,15 @@ def _patch_task(conn, task_id: str, body: dict):
         if hasattr(kb, "_append_event"):
             kb._append_event(conn, task_id, "updated", {"fields": list(updates), "source": "webui"})
 
-    if "assignee" in body:
+    requested_status = body.get("status")
+    # A combined "assignee + review" patch names the reviewer: request_review
+    # must record the current implementer before the task is handed over, so
+    # the assignment is deferred to request_review (mirrors the agent
+    # dashboard plugin's update_task).
+    review_assignee_deferred = (
+        str(requested_status or "").strip().lower() == "review" and "assignee" in body
+    )
+    if "assignee" in body and not review_assignee_deferred:
         if not kb.assign_task(conn, task_id, body.get("assignee") or None):
             raise LookupError("task not found")
 
@@ -413,6 +438,26 @@ def _patch_task(conn, task_id: str, body: dict):
     elif status == "blocked":
         if not kb.block_task(conn, task_id, reason=body.get("block_reason") or body.get("reason")):
             raise LookupError("task not found")
+    elif status == "scheduled":
+        if not hasattr(kb, "schedule_task"):
+            raise ValueError("status 'scheduled' is not supported by this hermes-agent")
+        if not kb.schedule_task(conn, task_id, reason=body.get("block_reason") or body.get("reason")):
+            raise RuntimeError("status transition to 'scheduled' not valid from current state")
+    elif status == "review":
+        # Structured review request (agent-owned transition): records the
+        # implementer/reviewer provenance and never counts as a block. This
+        # is an explicit human action, so it may override a live claim
+        # (force=True), matching the agent dashboard plugin.
+        if not hasattr(kb, "request_review"):
+            raise ValueError("status 'review' is not supported by this hermes-agent")
+        reviewer = (body.get("assignee") or None) if review_assignee_deferred else None
+        ok = kb.request_review(
+            conn, task_id, summary=body.get("summary"), reviewer=reviewer, force=True,
+        )
+        if ok and review_assignee_deferred and not body.get("assignee"):
+            ok = kb.assign_task(conn, task_id, None)
+        if not ok:
+            raise RuntimeError("status transition to 'review' not valid from current state")
     elif status == "archived":
         if not kb.archive_task(conn, task_id):
             raise LookupError("task not found")
@@ -437,9 +482,11 @@ def _patch_task(conn, task_id: str, body: dict):
         current = kb.get_task(conn, task_id)
         if not current:
             raise LookupError("task not found")
-        if current.status == "blocked":
+        if current.status in ("blocked", "scheduled"):
             if not kb.unblock_task(conn, task_id):
                 raise LookupError("task not found")
+        elif current.status == "review":
+            _reopen_review(kb, conn, task_id)
         else:
             if not _set_status_direct(conn, task_id, "ready"):
                 raise LookupError("task not found")
@@ -448,11 +495,28 @@ def _patch_task(conn, task_id: str, body: dict):
         # non-terminal columns. Uses the claim-aware helper that nulls out
         # claim_lock / claim_expires / worker_pid when leaving 'running'
         # and ends any active run with outcome='reclaimed'.
-        if not _set_status_direct(conn, task_id, status):
+        # "Changes requested" (review -> todo) goes through the agent's
+        # structured reopen instead, like the agent dashboard plugin.
+        current = kb.get_task(conn, task_id) if status == "todo" else None
+        if current is not None and current.status == "review":
+            _reopen_review(kb, conn, task_id)
+        elif not _set_status_direct(conn, task_id, status):
             raise LookupError("task not found")
     else:
         # _validate_status guarantees we never reach here, but be defensive.
         raise ValueError(f"unknown status: {status}")
+
+
+def _reopen_review(kb, conn, task_id: str) -> None:
+    """Send a task in ``review`` back to the implementer ("changes requested").
+
+    Uses the agent's ``reopen_review_task`` (parent re-gating, stale-run
+    recovery, ``review_reopened`` event) instead of a raw status write.
+    """
+    if not hasattr(kb, "reopen_review_task"):
+        raise ValueError("reopening a review task is not supported by this hermes-agent")
+    if not kb.reopen_review_task(conn, task_id):
+        raise RuntimeError("could not reopen task from review")
 
 
 def _patch_task_payload(task_id: str, body: dict, *, board=None):

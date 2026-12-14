@@ -217,6 +217,36 @@ class FakeKanbanDB:
         self._event(task_id, "unblocked", {})
         return True
 
+    def request_review(self, conn, task_id, summary=None, metadata=None, reviewer=None,
+                       expected_run_id=None, force=False):
+        # Mirrors kanban_db.request_review: only running/ready may enter review.
+        task = self.get_task(conn, task_id)
+        if not task or task.status not in ("running", "ready"):
+            return False
+        implementer = task.assignee
+        if reviewer is not None:
+            task.assignee = reviewer
+        task.status = "review"
+        self._event(task_id, "review_requested",
+                    {"implementer": implementer, "reviewer": reviewer, "summary": summary})
+        return True
+
+    def reopen_review_task(self, conn, task_id):
+        task = self.get_task(conn, task_id)
+        if not task or task.status != "review":
+            return False
+        task.status = "ready"
+        self._event(task_id, "review_reopened", {})
+        return True
+
+    def schedule_task(self, conn, task_id, reason=None, expected_run_id=None):
+        task = self.get_task(conn, task_id)
+        if not task or task.status not in ("ready", "todo", "running", "blocked"):
+            return False
+        task.status = "scheduled"
+        self._event(task_id, "scheduled", {"reason": reason})
+        return True
+
     def known_assignees(self, conn):
         return sorted({task.assignee for task in conn.tasks if task.assignee})
 
@@ -1031,6 +1061,93 @@ def test_board_param_isolates_task_writes_between_boards(monkeypatch):
     bridge._create_task_payload({"title": "task on B"}, board="board-b")
     assert "board-a" in seen_boards
     assert "board-b" in seen_boards
+
+
+def _columns_containing(payload, task_id):
+    return [
+        col["name"]
+        for col in payload["columns"]
+        for task in col["tasks"]
+        if task["id"] == task_id
+    ]
+
+
+def test_review_task_appears_exactly_once_in_review_column(monkeypatch):
+    """R158: a task the agent moved to 'review' must stay visible on the board."""
+    bridge = _load_bridge(monkeypatch)
+    kb = bridge._kb()
+    # The agent (worker) requests review on t_1.
+    assert kb.request_review(kb.connect(), "t_1", summary="ready for eyes", reviewer="qa") is True
+    assert kb.get_task(kb.connect(), "t_1").status == "review"
+
+    payload = bridge._board_payload(_parsed())
+
+    assert _columns_containing(payload, "t_1") == ["review"]
+    assert "review" in [col["name"] for col in payload["columns"]]
+    assert "review" in bridge._config_payload()["columns"]
+
+
+def test_unknown_agent_status_is_kept_in_visible_fallback_column(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    kb = bridge._kb()
+    kb.get_task(kb.connect(), "t_2").status = "quarantined"  # a status this WebUI doesn't know
+
+    payload = bridge._board_payload(_parsed())
+
+    assert _columns_containing(payload, "t_2") == ["quarantined"]
+    fallback = [col for col in payload["columns"] if col["name"] == "quarantined"]
+    assert fallback and fallback[0].get("fallback") is True
+
+
+def test_patch_status_review_uses_structured_request_review(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    kb = bridge._kb()
+
+    out = bridge._patch_task_payload("t_1", {"status": "review", "assignee": "qa", "summary": "done?"})
+
+    assert out["task"]["status"] == "review"
+    assert out["task"]["assignee"] == "qa"
+    review_events = [e for e in kb.events if e.task_id == "t_1" and e.kind == "review_requested"]
+    assert len(review_events) == 1
+    # Implementer is captured BEFORE the hand-over to the reviewer.
+    assert review_events[0].payload["implementer"] == "webui-test"
+    assert review_events[0].payload["reviewer"] == "qa"
+    # No separate raw assignment happened ahead of the review request.
+    assert not [e for e in kb.events if e.task_id == "t_1" and e.kind == "assigned"]
+
+
+def test_patch_status_review_from_invalid_state_is_conflict(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    # t_2 is blocked; the agent only allows running/ready -> review.
+    try:
+        bridge._patch_task_payload("t_2", {"status": "review"})
+    except RuntimeError as exc:
+        assert "review" in str(exc)
+    else:
+        raise AssertionError("expected RuntimeError (HTTP 409)")
+    kb = bridge._kb()
+    assert kb.get_task(kb.connect(), "t_2").status == "blocked"
+
+
+def test_moving_review_task_back_to_ready_reopens_via_agent(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    kb = bridge._kb()
+    kb.request_review(kb.connect(), "t_1")
+
+    out = bridge._patch_task_payload("t_1", {"status": "ready"})
+
+    assert out["task"]["status"] == "ready"
+    assert [e.kind for e in kb.events if e.task_id == "t_1"][-1] == "review_reopened"
+
+
+def test_patch_status_scheduled_and_back_to_ready(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    kb = bridge._kb()
+
+    assert bridge._patch_task_payload("t_1", {"status": "scheduled"})["task"]["status"] == "scheduled"
+    assert _columns_containing(bridge._board_payload(_parsed()), "t_1") == ["scheduled"]
+    assert bridge._patch_task_payload("t_1", {"status": "ready"})["task"]["status"] == "ready"
+    assert [e.kind for e in kb.events if e.task_id == "t_1"][-1] == "unblocked"
 
 
 def _spy_dispatch(monkeypatch, bridge):
