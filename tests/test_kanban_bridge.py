@@ -28,6 +28,7 @@ class FakeTask:
     tenant: str | None = None
     priority: int = 0
     body: str | None = None
+    idempotency_key: str | None = None
 
 
 @dataclass
@@ -93,6 +94,13 @@ class FakeConn:
                 if e.id > since
             ][:limit]
             return SimpleNamespace(fetchall=lambda: rows)
+        if "WHERE idempotency_key = ?" in sql:
+            (key,) = params
+            match = next(
+                (t for t in self.tasks if t.idempotency_key == key and t.status != "archived"),
+                None,
+            )
+            return SimpleNamespace(fetchone=lambda: FakeRow(id=match.id) if match else None)
         if sql.startswith("UPDATE tasks SET "):
             fields = [part.strip().split(" = ")[0] for part in sql[len("UPDATE tasks SET "):].split(" WHERE id = ")[0].split(",")]
             *values, task_id = params
@@ -161,6 +169,10 @@ class FakeKanbanDB:
         self.next_event_id += 1
 
     def create_task(self, conn, **kwargs):
+        key = kwargs.get("idempotency_key")
+        existing = next((t for t in self.tasks if key and t.idempotency_key == key), None)
+        if existing is not None:
+            return existing.id
         task_id = f"t_{self.next_id}"
         self.next_id += 1
         status = "triage" if kwargs.get("triage") else "ready"
@@ -173,9 +185,16 @@ class FakeKanbanDB:
             int(kwargs.get("priority") or 0),
             kwargs.get("body"),
         )
+        task.idempotency_key = key
         self.tasks.append(task)
         self._event(task_id, "created", {"status": status})
         return task_id
+
+    def delete_task(self, conn, task_id):
+        before = len(self.tasks)
+        self.tasks[:] = [task for task in self.tasks if task.id != task_id]
+        self.events[:] = [event for event in self.events if event.task_id != task_id]
+        return len(self.tasks) != before
 
     def assign_task(self, conn, task_id, assignee):
         task = self.get_task(conn, task_id)
@@ -1148,6 +1167,91 @@ def test_patch_status_scheduled_and_back_to_ready(monkeypatch):
     assert _columns_containing(bridge._board_payload(_parsed()), "t_1") == ["scheduled"]
     assert bridge._patch_task_payload("t_1", {"status": "ready"})["task"]["status"] == "ready"
     assert [e.kind for e in kb.events if e.task_id == "t_1"][-1] == "unblocked"
+
+
+def _snapshot(kb):
+    import copy
+    return copy.deepcopy(kb.tasks), copy.deepcopy(kb.events)
+
+
+def _expect(exc_type, fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except exc_type as exc:
+        return exc
+    raise AssertionError(f"expected {exc_type.__name__}")
+
+
+def test_create_with_unsupported_status_writes_nothing(monkeypatch):
+    """R159: validation must happen before the insert, so a rejected create
+    leaves no task behind (and a retry can't produce a duplicate)."""
+    bridge = _load_bridge(monkeypatch)
+    kb = bridge._kb()
+    before = _snapshot(kb)
+
+    _expect(ValueError, bridge._create_task_payload, {"title": "x", "status": "bogus"})
+    _expect(ValueError, bridge._create_task_payload, {"title": "x", "status": "running"})
+
+    assert _snapshot(kb) == before
+
+
+def test_create_with_refused_initial_transition_is_rolled_back(monkeypatch):
+    """A valid status the agent refuses for the new task's state (review is
+    only allowed from running/ready; triage=True lands in triage) must not
+    leave the inserted task or its events behind."""
+    bridge = _load_bridge(monkeypatch)
+    kb = bridge._kb()
+    before = _snapshot(kb)
+
+    _expect(RuntimeError, bridge._create_task_payload,
+            {"title": "x", "triage": True, "status": "review"})
+
+    assert _snapshot(kb) == before
+
+
+def test_create_refusal_never_deletes_an_idempotent_existing_task(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    kb = bridge._kb()
+    first = bridge._create_task_payload({"title": "x", "triage": True, "idempotency_key": "k1"})
+    task_id = first["task"]["id"]
+
+    _expect(RuntimeError, bridge._create_task_payload,
+            {"title": "x", "triage": True, "idempotency_key": "k1", "status": "review"})
+
+    assert kb.get_task(kb.connect(), task_id) is not None
+
+
+def test_patch_rejected_status_leaves_title_and_assignee_unchanged(monkeypatch):
+    """R159: an invalid transition combined with a title/assignee change must
+    not persist the title or assignee."""
+    bridge = _load_bridge(monkeypatch)
+    kb = bridge._kb()
+    before = _snapshot(kb)
+
+    # Unknown status, and the dispatcher-owned 'running' state: 400s.
+    _expect(ValueError, bridge._patch_task_payload, "t_1",
+            {"title": "renamed", "assignee": "someone", "status": "bogus"})
+    _expect(ValueError, bridge._patch_task_payload, "t_1",
+            {"title": "renamed", "assignee": "someone", "status": "running"})
+    # Valid status that the agent refuses for the current state (t_2 is
+    # blocked; review is only allowed from running/ready): 409.
+    _expect(RuntimeError, bridge._patch_task_payload, "t_2",
+            {"title": "renamed", "assignee": "someone", "status": "review"})
+    # Invalid field value alongside a valid status.
+    _expect(ValueError, bridge._patch_task_payload, "t_1",
+            {"priority": "high", "status": "done"})
+
+    assert _snapshot(kb) == before
+
+
+def test_patch_valid_status_with_title_still_applies_everything(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    out = bridge._patch_task_payload(
+        "t_1", {"title": "renamed", "assignee": "someone", "status": "done"}
+    )
+    assert out["task"]["title"] == "renamed"
+    assert out["task"]["assignee"] == "someone"
+    assert out["task"]["status"] == "done"
 
 
 def _spy_dispatch(monkeypatch, bridge):
