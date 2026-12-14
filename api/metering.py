@@ -26,9 +26,11 @@ For HIGH/LOW tracking, every stats snapshot records the current global tps
 (only when > 0 — idle periods are skipped) into a rolling 60-minute history.
 The max/min of that history gives the peak throughput observed over the past hour.
 
-The ticker in streaming.py calls get_interval() — it returns 1.0 when streams
-are actively receiving output deltas so message headers update at 1 Hz, and 10.0 when idle
-so the ticker exits and no idle readings are emitted.
+The ticker in streaming.py (run_metering_ticker) polls get_interval() — it
+returns 1.0 when streams are actively receiving output deltas so message headers
+update at 1 Hz, and 10.0 when idle so no idle readings are emitted. The ticker
+keeps polling (cancellably) through idle periods instead of exiting, because a
+stream is registered before its first token and may pause mid-turn.
 
 Usage from api/streaming.py
 ─────────────────────────────
@@ -226,6 +228,23 @@ class GlobalMeter:
                 if session is not None and session.ttft_ms is not None:
                     stats['ttft_ms'] = session.ttft_ms
             return stats
+
+
+def run_metering_ticker(stop_event, is_active, emit, *, poll: float = 1.0) -> None:
+    """Emit periodic metering updates for one stream until ``stop_event`` is set.
+
+    ``is_active()`` says whether there is live output to report (normally
+    ``meter().get_interval() < 10.0``); ``emit()`` sends one update. Idle
+    periods emit nothing, but the loop keeps waiting rather than exiting: the
+    ticker starts when the stream is registered, i.e. before its first token,
+    and a stream can also go quiet mid-turn (tool calls). Exiting on the first
+    idle check meant a lone stream never got periodic updates at all.
+    ``stop_event.wait`` makes every wait cancellable, so the stream's teardown
+    (which always sets the event) ends the thread within one ``poll``.
+    """
+    while not stop_event.wait(poll):
+        if is_active():
+            emit()
 
 
 # ── Module-level singleton ─────────────────────────────────────────────────────
