@@ -714,16 +714,32 @@ def _bulk_tasks_payload(body: dict, *, board=None):
     return {"results": results, "read_only": False}
 
 
-def _dispatch_payload(parsed):
-    """Trigger a single-pass kanban dispatcher run and return the dispatch result."""
-    board = _resolve_board(parsed)
+def _dispatch_payload(parsed, *, board=None):
+    """Trigger a single-pass kanban dispatcher run and return the dispatch result.
+
+    ``board`` is the slug the POST router already resolved (``?board=`` query
+    first, then the JSON body's ``board``). When the caller passes none we
+    fall back to the query param and finally to the agent's active board.
+
+    The board is resolved ONCE here and the same explicit slug is handed to
+    both the DB connection and ``dispatch_once``. ``dispatch_once`` derives
+    the dispatch lock, workspace root and the spawned worker's
+    ``HERMES_KANBAN_DB`` / ``HERMES_KANBAN_BOARD`` from its own ``board``
+    argument; omitting it made those fall back to the *current* board while
+    the claim was written to the requested board's DB, so a task could be
+    marked running on board B while its worker ran against board A.
+    """
     kb = _kb()
+    if board is None:
+        board = _resolve_board(parsed)
+    if board is None and hasattr(kb, "get_current_board"):
+        board = kb.get_current_board()
     dry_run = _bool_query(parsed, "dry_run", False)
     max_spawn = _int_query(parsed, "max", 8, minimum=1, maximum=100)
     if not hasattr(kb, "dispatch_once"):
         raise ValueError("dispatcher is unavailable")
     with _conn(board=board) as conn:
-        result = kb.dispatch_once(conn, dry_run=dry_run, max_spawn=max_spawn)
+        result = kb.dispatch_once(conn, dry_run=dry_run, max_spawn=max_spawn, board=board)
     if isinstance(result, dict):
         return result
     try:
@@ -1244,7 +1260,7 @@ def handle_kanban_post(handler, parsed, body) -> bool | None:
         board_b = _resolve_board_from_body(body)
         board = board_q if board_q is not None else board_b
         if path == "/api/kanban/dispatch":
-            return j(handler, _dispatch_payload(parsed)) or True
+            return j(handler, _dispatch_payload(parsed, board=board)) or True
         if path == "/api/kanban/tasks/bulk":
             return j(handler, _bulk_tasks_payload(body, board=board)) or True
         if path == "/api/kanban/tasks":

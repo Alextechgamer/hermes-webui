@@ -238,8 +238,8 @@ class FakeKanbanDB:
         from pathlib import Path
         return Path(f"/tmp/hermes-kanban/{task_id}.log")
 
-    def dispatch_once(self, conn, dry_run=False, max_spawn=8):
-        return {"dry_run": dry_run, "max_spawn": max_spawn, "spawned": []}
+    def dispatch_once(self, conn, dry_run=False, max_spawn=8, board=None):
+        return {"dry_run": dry_run, "max_spawn": max_spawn, "board": board, "spawned": []}
 
     def add_comment(self, conn, task_id, author, body):
         self.comments.append(SimpleNamespace(id=len(self.comments) + 1, task_id=task_id, author=author, body=body))
@@ -1031,6 +1031,101 @@ def test_board_param_isolates_task_writes_between_boards(monkeypatch):
     bridge._create_task_payload({"title": "task on B"}, board="board-b")
     assert "board-a" in seen_boards
     assert "board-b" in seen_boards
+
+
+def _spy_dispatch(monkeypatch, bridge):
+    """Record which board the DB connection and the dispatcher each resolve.
+
+    The spy mirrors hermes-agent's ``dispatch_once``: the dispatch lock, the
+    scratch workspace root and the spawned worker's HERMES_KANBAN_BOARD are
+    all derived from the ``board`` argument, falling back to the *current*
+    board when it is omitted (kanban_db.kanban_db_path / workspaces_root /
+    _default_spawn).
+    """
+    kb = bridge._kb()
+    seen = {"connect": [], "worker": []}
+    original_connect = kb.connect
+
+    def spying_connect(*args, **kwargs):
+        seen["connect"].append(kwargs.get("board"))
+        return original_connect(*args, **kwargs)
+
+    def stub_dispatch_once(conn, *, dry_run=False, max_spawn=8, board=None):
+        resolved = board or kb.get_current_board()
+        seen["worker"].append({
+            "board": resolved,
+            "lock": f"boards/{resolved}/kanban.db.dispatch.lock",
+            "workspace": f"boards/{resolved}/workspaces",
+        })
+        return {"spawned": 1}
+
+    monkeypatch.setattr(kb, "connect", spying_connect)
+    monkeypatch.setattr(kb, "dispatch_once", stub_dispatch_once)
+    return seen
+
+
+def test_dispatch_pins_requested_board_for_db_and_worker(monkeypatch):
+    """R031: dispatch on board B while A is current must claim AND launch on B.
+
+    Before the fix the bridge opened B's DB but called ``dispatch_once``
+    without ``board``, so the lock, workspace and worker resolved to the
+    current board A; a JSON-body ``board`` was ignored entirely for
+    dispatch.
+    """
+    bridge = _load_bridge(monkeypatch)
+    bridge._create_board_payload({"slug": "board-a", "name": "A"})
+    bridge._create_board_payload({"slug": "board-b", "name": "B"})
+    bridge._switch_board_payload("board-a")
+    seen = _spy_dispatch(monkeypatch, bridge)
+    monkeypatch.setattr(bridge, "j", lambda handler, payload, **_kw: True)
+
+    class FakeHandler:
+        pass
+
+    # Board via query string.
+    assert bridge.handle_kanban_post(
+        FakeHandler(), _parsed(path="/api/kanban/dispatch", query="board=board-b"), {},
+    ) is True
+    # Board via JSON body only.
+    assert bridge.handle_kanban_post(
+        FakeHandler(), _parsed(path="/api/kanban/dispatch"), {"board": "board-b"},
+    ) is True
+
+    assert seen["connect"] == ["board-b", "board-b"]
+    assert [w["board"] for w in seen["worker"]] == ["board-b", "board-b"]
+    for worker in seen["worker"]:
+        assert "board-a" not in worker["lock"]
+        assert "board-a" not in worker["workspace"]
+
+
+def test_dispatch_query_board_takes_precedence_over_body(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    bridge._create_board_payload({"slug": "board-a", "name": "A"})
+    bridge._create_board_payload({"slug": "board-b", "name": "B"})
+    seen = _spy_dispatch(monkeypatch, bridge)
+    monkeypatch.setattr(bridge, "j", lambda handler, payload, **_kw: True)
+
+    bridge.handle_kanban_post(
+        object(), _parsed(path="/api/kanban/dispatch", query="board=board-b"), {"board": "board-a"},
+    )
+
+    assert seen["connect"] == ["board-b"]
+    assert [w["board"] for w in seen["worker"]] == ["board-b"]
+
+
+def test_boardless_dispatch_resolves_current_board_once(monkeypatch):
+    """With no board given, the active board is resolved once and the same
+    explicit slug reaches both the DB connection and the dispatcher, so an
+    active-board switch can't split the claim from the worker."""
+    bridge = _load_bridge(monkeypatch)
+    bridge._create_board_payload({"slug": "board-a", "name": "A"})
+    bridge._switch_board_payload("board-a")
+    seen = _spy_dispatch(monkeypatch, bridge)
+
+    bridge._dispatch_payload(_parsed(path="/api/kanban/dispatch"))
+
+    assert seen["connect"] == ["board-a"]
+    assert [w["board"] for w in seen["worker"]] == ["board-a"]
 
 
 # ── SSE streaming tests ──────────────────────────────────────────────────────
