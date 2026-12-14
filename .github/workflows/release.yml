@@ -45,15 +45,24 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Extract tags from the git ref (supports vX.Y and vX.Y.Z formats)
+      # Extract tags from the git ref (supports vX.Y and vX.Y.Z formats).
+      # Stable and experimental tag sets must stay disjoint: an experimental
+      # build must never overwrite a numbered stable image. Both patterns are
+      # anchored (an unanchored `v(...)` also matches inside `exp-vX.Y.Z`),
+      # each rule is enabled only for its own channel, and experimental
+      # version tags keep an `exp-` prefix (exp-vX.Y.Z -> :exp-X.Y.Z).
+      # latest=false: `latest` comes only from the explicit stable rule below.
+      # tests/test_release_workflow_tags.py guards these rules.
       - name: Extract metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository }}
+          flavor: |
+            latest=false
           tags: |
-            type=match,pattern=v(\d+\.\d+(?:\.\d+)?),group=1
-            type=match,pattern=exp-v(\d+\.\d+(?:\.\d+)?),group=1
+            type=match,pattern=^v(\d+\.\d+(?:\.\d+)?)$,group=1,enable=${{ steps.channel.outputs.is_stable == 'true' }}
+            type=match,pattern=^exp-v(\d+\.\d+(?:\.\d+)?)$,group=1,prefix=exp-,enable=${{ steps.channel.outputs.is_stable == 'false' }}
             type=raw,value=latest,enable=${{ steps.channel.outputs.is_stable == 'true' }}
             type=raw,value=experimental,enable=${{ steps.channel.outputs.is_stable == 'false' }}
 

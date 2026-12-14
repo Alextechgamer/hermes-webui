@@ -59,7 +59,7 @@ from api.helpers import (
 )
 from api.compression_anchor import is_context_compression_marker, visible_messages_for_anchor
 from api.compression_recovery import stamp_compression_exhausted_recovery
-from api.metering import meter
+from api.metering import meter, run_metering_ticker
 from api.run_journal import RunJournalWriter
 from api.todo_state import attach_todo_state, emit_todo_state
 from api.turn_journal import append_turn_journal_event_for_stream
@@ -9016,8 +9016,11 @@ def _run_agent_streaming(
         return _usage
 
     # Metering ticker — emits a metering event at 1 Hz while sessions are active.
-    # When get_interval() returns >= 10.0 (no active sessions), the ticker exits
-    # so no idle readings are emitted and the SSE consumer sees nothing.
+    # When get_interval() returns >= 10.0 (no active sessions) nothing is
+    # emitted, so the SSE consumer sees no idle readings. The ticker keeps
+    # polling instead of exiting: it starts right after begin_session(), before
+    # the first token, and must still be running once output arrives (and
+    # after a mid-turn pause). _metering_stop (set in the outer finally) ends it.
     #
     # #4633/#2476: begin_session() and the ticker .start() are deferred into the
     # outer `try` below so the outer `finally` (which pops STREAMS/CANCEL_FLAGS)
@@ -9030,16 +9033,17 @@ def _run_agent_streaming(
     _metering_stop = threading.Event()
 
     def _metering_ticker():
-        while True:
-            interval = meter().get_interval()
-            if interval >= 10.0:
-                break  # nothing active — stop the ticker
-            if _metering_stop.wait(interval):
-                break  # stream was cancelled or ended — exit
+        def _emit_tick():
             stats = meter().get_stats(stream_id)
             stats['session_id'] = session_id
             stats['usage'] = _live_usage_snapshot()
             put('metering', stats)
+
+        run_metering_ticker(
+            _metering_stop,
+            lambda: meter().get_interval() < 10.0,
+            _emit_tick,
+        )
 
     _metering_thread = threading.Thread(target=_metering_ticker, daemon=True)
 

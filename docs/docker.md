@@ -20,7 +20,7 @@ The WebUI Docker image is published to `ghcr.io/nesquena/hermes-webui` with thes
 | `:latest` | stable | The most recent stable release (from `v*` tags). Suitable for production. |
 | `:experimental` | experimental | The most recent experimental release (from `exp-v*` tags). For early testing; may include breaking changes or unfinished features. Do not run in production. |
 | `:X.Y` / `:X.Y.Z` | stable | Pinned stable releases (e.g., `:1.5`, `:1.5.0`). |
-| `:X.Y` / `:X.Y.Z` | experimental | Pinned experimental releases — same version numbers but pushed from `exp-v*` tags. The `:experimental` floating tag always points at the latest of these. |
+| `:exp-X.Y` / `:exp-X.Y.Z` | experimental | Pinned experimental releases, pushed from `exp-v*` tags (e.g. `exp-v0.52.264` → `:exp-0.52.264`). The `exp-` prefix keeps them from ever overwriting a stable `:X.Y.Z` image with the same version number. The `:experimental` floating tag always points at the latest of these. |
 
 To track experimental builds in Docker Compose, use the `:experimental` tag:
 

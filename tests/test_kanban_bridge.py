@@ -28,6 +28,7 @@ class FakeTask:
     tenant: str | None = None
     priority: int = 0
     body: str | None = None
+    idempotency_key: str | None = None
 
 
 @dataclass
@@ -93,6 +94,13 @@ class FakeConn:
                 if e.id > since
             ][:limit]
             return SimpleNamespace(fetchall=lambda: rows)
+        if "WHERE idempotency_key = ?" in sql:
+            (key,) = params
+            match = next(
+                (t for t in self.tasks if t.idempotency_key == key and t.status != "archived"),
+                None,
+            )
+            return SimpleNamespace(fetchone=lambda: FakeRow(id=match.id) if match else None)
         if sql.startswith("UPDATE tasks SET "):
             fields = [part.strip().split(" = ")[0] for part in sql[len("UPDATE tasks SET "):].split(" WHERE id = ")[0].split(",")]
             *values, task_id = params
@@ -161,6 +169,10 @@ class FakeKanbanDB:
         self.next_event_id += 1
 
     def create_task(self, conn, **kwargs):
+        key = kwargs.get("idempotency_key")
+        existing = next((t for t in self.tasks if key and t.idempotency_key == key), None)
+        if existing is not None:
+            return existing.id
         task_id = f"t_{self.next_id}"
         self.next_id += 1
         status = "triage" if kwargs.get("triage") else "ready"
@@ -173,9 +185,16 @@ class FakeKanbanDB:
             int(kwargs.get("priority") or 0),
             kwargs.get("body"),
         )
+        task.idempotency_key = key
         self.tasks.append(task)
         self._event(task_id, "created", {"status": status})
         return task_id
+
+    def delete_task(self, conn, task_id):
+        before = len(self.tasks)
+        self.tasks[:] = [task for task in self.tasks if task.id != task_id]
+        self.events[:] = [event for event in self.events if event.task_id != task_id]
+        return len(self.tasks) != before
 
     def assign_task(self, conn, task_id, assignee):
         task = self.get_task(conn, task_id)
@@ -217,6 +236,36 @@ class FakeKanbanDB:
         self._event(task_id, "unblocked", {})
         return True
 
+    def request_review(self, conn, task_id, summary=None, metadata=None, reviewer=None,
+                       expected_run_id=None, force=False):
+        # Mirrors kanban_db.request_review: only running/ready may enter review.
+        task = self.get_task(conn, task_id)
+        if not task or task.status not in ("running", "ready"):
+            return False
+        implementer = task.assignee
+        if reviewer is not None:
+            task.assignee = reviewer
+        task.status = "review"
+        self._event(task_id, "review_requested",
+                    {"implementer": implementer, "reviewer": reviewer, "summary": summary})
+        return True
+
+    def reopen_review_task(self, conn, task_id):
+        task = self.get_task(conn, task_id)
+        if not task or task.status != "review":
+            return False
+        task.status = "ready"
+        self._event(task_id, "review_reopened", {})
+        return True
+
+    def schedule_task(self, conn, task_id, reason=None, expected_run_id=None):
+        task = self.get_task(conn, task_id)
+        if not task or task.status not in ("ready", "todo", "running", "blocked"):
+            return False
+        task.status = "scheduled"
+        self._event(task_id, "scheduled", {"reason": reason})
+        return True
+
     def known_assignees(self, conn):
         return sorted({task.assignee for task in conn.tasks if task.assignee})
 
@@ -238,8 +287,8 @@ class FakeKanbanDB:
         from pathlib import Path
         return Path(f"/tmp/hermes-kanban/{task_id}.log")
 
-    def dispatch_once(self, conn, dry_run=False, max_spawn=8):
-        return {"dry_run": dry_run, "max_spawn": max_spawn, "spawned": []}
+    def dispatch_once(self, conn, dry_run=False, max_spawn=8, board=None):
+        return {"dry_run": dry_run, "max_spawn": max_spawn, "board": board, "spawned": []}
 
     def add_comment(self, conn, task_id, author, body):
         self.comments.append(SimpleNamespace(id=len(self.comments) + 1, task_id=task_id, author=author, body=body))
@@ -1031,6 +1080,273 @@ def test_board_param_isolates_task_writes_between_boards(monkeypatch):
     bridge._create_task_payload({"title": "task on B"}, board="board-b")
     assert "board-a" in seen_boards
     assert "board-b" in seen_boards
+
+
+def _columns_containing(payload, task_id):
+    return [
+        col["name"]
+        for col in payload["columns"]
+        for task in col["tasks"]
+        if task["id"] == task_id
+    ]
+
+
+def test_review_task_appears_exactly_once_in_review_column(monkeypatch):
+    """R158: a task the agent moved to 'review' must stay visible on the board."""
+    bridge = _load_bridge(monkeypatch)
+    kb = bridge._kb()
+    # The agent (worker) requests review on t_1.
+    assert kb.request_review(kb.connect(), "t_1", summary="ready for eyes", reviewer="qa") is True
+    assert kb.get_task(kb.connect(), "t_1").status == "review"
+
+    payload = bridge._board_payload(_parsed())
+
+    assert _columns_containing(payload, "t_1") == ["review"]
+    assert "review" in [col["name"] for col in payload["columns"]]
+    assert "review" in bridge._config_payload()["columns"]
+
+
+def test_unknown_agent_status_is_kept_in_visible_fallback_column(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    kb = bridge._kb()
+    kb.get_task(kb.connect(), "t_2").status = "quarantined"  # a status this WebUI doesn't know
+
+    payload = bridge._board_payload(_parsed())
+
+    assert _columns_containing(payload, "t_2") == ["quarantined"]
+    fallback = [col for col in payload["columns"] if col["name"] == "quarantined"]
+    assert fallback and fallback[0].get("fallback") is True
+
+
+def test_patch_status_review_uses_structured_request_review(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    kb = bridge._kb()
+
+    out = bridge._patch_task_payload("t_1", {"status": "review", "assignee": "qa", "summary": "done?"})
+
+    assert out["task"]["status"] == "review"
+    assert out["task"]["assignee"] == "qa"
+    review_events = [e for e in kb.events if e.task_id == "t_1" and e.kind == "review_requested"]
+    assert len(review_events) == 1
+    # Implementer is captured BEFORE the hand-over to the reviewer.
+    assert review_events[0].payload["implementer"] == "webui-test"
+    assert review_events[0].payload["reviewer"] == "qa"
+    # No separate raw assignment happened ahead of the review request.
+    assert not [e for e in kb.events if e.task_id == "t_1" and e.kind == "assigned"]
+
+
+def test_patch_status_review_from_invalid_state_is_conflict(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    # t_2 is blocked; the agent only allows running/ready -> review.
+    try:
+        bridge._patch_task_payload("t_2", {"status": "review"})
+    except RuntimeError as exc:
+        assert "review" in str(exc)
+    else:
+        raise AssertionError("expected RuntimeError (HTTP 409)")
+    kb = bridge._kb()
+    assert kb.get_task(kb.connect(), "t_2").status == "blocked"
+
+
+def test_moving_review_task_back_to_ready_reopens_via_agent(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    kb = bridge._kb()
+    kb.request_review(kb.connect(), "t_1")
+
+    out = bridge._patch_task_payload("t_1", {"status": "ready"})
+
+    assert out["task"]["status"] == "ready"
+    assert [e.kind for e in kb.events if e.task_id == "t_1"][-1] == "review_reopened"
+
+
+def test_patch_status_scheduled_and_back_to_ready(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    kb = bridge._kb()
+
+    assert bridge._patch_task_payload("t_1", {"status": "scheduled"})["task"]["status"] == "scheduled"
+    assert _columns_containing(bridge._board_payload(_parsed()), "t_1") == ["scheduled"]
+    assert bridge._patch_task_payload("t_1", {"status": "ready"})["task"]["status"] == "ready"
+    assert [e.kind for e in kb.events if e.task_id == "t_1"][-1] == "unblocked"
+
+
+def _snapshot(kb):
+    import copy
+    return copy.deepcopy(kb.tasks), copy.deepcopy(kb.events)
+
+
+def _expect(exc_type, fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except exc_type as exc:
+        return exc
+    raise AssertionError(f"expected {exc_type.__name__}")
+
+
+def test_create_with_unsupported_status_writes_nothing(monkeypatch):
+    """R159: validation must happen before the insert, so a rejected create
+    leaves no task behind (and a retry can't produce a duplicate)."""
+    bridge = _load_bridge(monkeypatch)
+    kb = bridge._kb()
+    before = _snapshot(kb)
+
+    _expect(ValueError, bridge._create_task_payload, {"title": "x", "status": "bogus"})
+    _expect(ValueError, bridge._create_task_payload, {"title": "x", "status": "running"})
+
+    assert _snapshot(kb) == before
+
+
+def test_create_with_refused_initial_transition_is_rolled_back(monkeypatch):
+    """A valid status the agent refuses for the new task's state (review is
+    only allowed from running/ready; triage=True lands in triage) must not
+    leave the inserted task or its events behind."""
+    bridge = _load_bridge(monkeypatch)
+    kb = bridge._kb()
+    before = _snapshot(kb)
+
+    _expect(RuntimeError, bridge._create_task_payload,
+            {"title": "x", "triage": True, "status": "review"})
+
+    assert _snapshot(kb) == before
+
+
+def test_create_refusal_never_deletes_an_idempotent_existing_task(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    kb = bridge._kb()
+    first = bridge._create_task_payload({"title": "x", "triage": True, "idempotency_key": "k1"})
+    task_id = first["task"]["id"]
+
+    _expect(RuntimeError, bridge._create_task_payload,
+            {"title": "x", "triage": True, "idempotency_key": "k1", "status": "review"})
+
+    assert kb.get_task(kb.connect(), task_id) is not None
+
+
+def test_patch_rejected_status_leaves_title_and_assignee_unchanged(monkeypatch):
+    """R159: an invalid transition combined with a title/assignee change must
+    not persist the title or assignee."""
+    bridge = _load_bridge(monkeypatch)
+    kb = bridge._kb()
+    before = _snapshot(kb)
+
+    # Unknown status, and the dispatcher-owned 'running' state: 400s.
+    _expect(ValueError, bridge._patch_task_payload, "t_1",
+            {"title": "renamed", "assignee": "someone", "status": "bogus"})
+    _expect(ValueError, bridge._patch_task_payload, "t_1",
+            {"title": "renamed", "assignee": "someone", "status": "running"})
+    # Valid status that the agent refuses for the current state (t_2 is
+    # blocked; review is only allowed from running/ready): 409.
+    _expect(RuntimeError, bridge._patch_task_payload, "t_2",
+            {"title": "renamed", "assignee": "someone", "status": "review"})
+    # Invalid field value alongside a valid status.
+    _expect(ValueError, bridge._patch_task_payload, "t_1",
+            {"priority": "high", "status": "done"})
+
+    assert _snapshot(kb) == before
+
+
+def test_patch_valid_status_with_title_still_applies_everything(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    out = bridge._patch_task_payload(
+        "t_1", {"title": "renamed", "assignee": "someone", "status": "done"}
+    )
+    assert out["task"]["title"] == "renamed"
+    assert out["task"]["assignee"] == "someone"
+    assert out["task"]["status"] == "done"
+
+
+def _spy_dispatch(monkeypatch, bridge):
+    """Record which board the DB connection and the dispatcher each resolve.
+
+    The spy mirrors hermes-agent's ``dispatch_once``: the dispatch lock, the
+    scratch workspace root and the spawned worker's HERMES_KANBAN_BOARD are
+    all derived from the ``board`` argument, falling back to the *current*
+    board when it is omitted (kanban_db.kanban_db_path / workspaces_root /
+    _default_spawn).
+    """
+    kb = bridge._kb()
+    seen = {"connect": [], "worker": []}
+    original_connect = kb.connect
+
+    def spying_connect(*args, **kwargs):
+        seen["connect"].append(kwargs.get("board"))
+        return original_connect(*args, **kwargs)
+
+    def stub_dispatch_once(conn, *, dry_run=False, max_spawn=8, board=None):
+        resolved = board or kb.get_current_board()
+        seen["worker"].append({
+            "board": resolved,
+            "lock": f"boards/{resolved}/kanban.db.dispatch.lock",
+            "workspace": f"boards/{resolved}/workspaces",
+        })
+        return {"spawned": 1}
+
+    monkeypatch.setattr(kb, "connect", spying_connect)
+    monkeypatch.setattr(kb, "dispatch_once", stub_dispatch_once)
+    return seen
+
+
+def test_dispatch_pins_requested_board_for_db_and_worker(monkeypatch):
+    """R031: dispatch on board B while A is current must claim AND launch on B.
+
+    Before the fix the bridge opened B's DB but called ``dispatch_once``
+    without ``board``, so the lock, workspace and worker resolved to the
+    current board A; a JSON-body ``board`` was ignored entirely for
+    dispatch.
+    """
+    bridge = _load_bridge(monkeypatch)
+    bridge._create_board_payload({"slug": "board-a", "name": "A"})
+    bridge._create_board_payload({"slug": "board-b", "name": "B"})
+    bridge._switch_board_payload("board-a")
+    seen = _spy_dispatch(monkeypatch, bridge)
+    monkeypatch.setattr(bridge, "j", lambda handler, payload, **_kw: True)
+
+    class FakeHandler:
+        pass
+
+    # Board via query string.
+    assert bridge.handle_kanban_post(
+        FakeHandler(), _parsed(path="/api/kanban/dispatch", query="board=board-b"), {},
+    ) is True
+    # Board via JSON body only.
+    assert bridge.handle_kanban_post(
+        FakeHandler(), _parsed(path="/api/kanban/dispatch"), {"board": "board-b"},
+    ) is True
+
+    assert seen["connect"] == ["board-b", "board-b"]
+    assert [w["board"] for w in seen["worker"]] == ["board-b", "board-b"]
+    for worker in seen["worker"]:
+        assert "board-a" not in worker["lock"]
+        assert "board-a" not in worker["workspace"]
+
+
+def test_dispatch_query_board_takes_precedence_over_body(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    bridge._create_board_payload({"slug": "board-a", "name": "A"})
+    bridge._create_board_payload({"slug": "board-b", "name": "B"})
+    seen = _spy_dispatch(monkeypatch, bridge)
+    monkeypatch.setattr(bridge, "j", lambda handler, payload, **_kw: True)
+
+    bridge.handle_kanban_post(
+        object(), _parsed(path="/api/kanban/dispatch", query="board=board-b"), {"board": "board-a"},
+    )
+
+    assert seen["connect"] == ["board-b"]
+    assert [w["board"] for w in seen["worker"]] == ["board-b"]
+
+
+def test_boardless_dispatch_resolves_current_board_once(monkeypatch):
+    """With no board given, the active board is resolved once and the same
+    explicit slug reaches both the DB connection and the dispatcher, so an
+    active-board switch can't split the claim from the worker."""
+    bridge = _load_bridge(monkeypatch)
+    bridge._create_board_payload({"slug": "board-a", "name": "A"})
+    bridge._switch_board_payload("board-a")
+    seen = _spy_dispatch(monkeypatch, bridge)
+
+    bridge._dispatch_payload(_parsed(path="/api/kanban/dispatch"))
+
+    assert seen["connect"] == ["board-a"]
+    assert [w["board"] for w in seen["worker"]] == ["board-a"]
 
 
 # ── SSE streaming tests ──────────────────────────────────────────────────────

@@ -13,6 +13,7 @@ Supported operations:
 
 from __future__ import annotations
 
+import contextlib
 import json
 from api.sse_chunked import end_sse_headers
 import time
@@ -22,7 +23,11 @@ from urllib.parse import parse_qs, unquote
 from api.helpers import bad, j
 from api.workspace import resolve_trusted_workspace
 
-BOARD_COLUMNS = ["triage", "todo", "ready", "running", "blocked", "done"]
+# Mirrors hermes-agent's kanban_db.VALID_STATUSES (minus "archived", which is
+# a filter toggle) and the agent dashboard plugin's column order. A status the
+# agent writes but this list omits would make tasks vanish from the board, so
+# _board_payload also renders any unrecognised status in a fallback column.
+BOARD_COLUMNS = ["triage", "todo", "scheduled", "ready", "running", "blocked", "review", "done"]
 _TASK_PREFIX = "/api/kanban/tasks/"
 
 
@@ -234,6 +239,19 @@ def _board_payload(parsed):
             {"name": name, "tasks": [row(task) for task in tasks if task.status == name]}
             for name in BOARD_COLUMNS
         ]
+        # Never drop a task because its status is unfamiliar (e.g. a status a
+        # newer hermes-agent introduced): surface it in its own column so it
+        # stays visible instead of looking lost.
+        unknown = sorted({
+            task.status for task in tasks
+            if task.status not in BOARD_COLUMNS and task.status != "archived"
+        }, key=str)
+        for name in unknown:
+            columns.append({
+                "name": name,
+                "tasks": [row(task) for task in tasks if task.status == name],
+                "fallback": True,
+            })
         if include_archived:
             columns.append({
                 "name": "archived",
@@ -342,8 +360,12 @@ def _create_task_payload(body: dict, *, board=None):
     except (TypeError, ValueError):
         raise ValueError("priority must be an integer")
     kb = _kb()
-    requested_status = body.get("status")
+    # Validate the whole request (including the initial status) BEFORE the
+    # insert, so a rejected request never leaves a task behind.
+    requested_status = _requested_status(kb, body)
+    idempotency_key = body.get("idempotency_key") or None
     with _conn(board=board) as conn:
+        may_preexist = bool(idempotency_key) and _idempotent_task_may_exist(conn, idempotency_key)
         task_id = kb.create_task(
             conn,
             title=title,
@@ -361,8 +383,63 @@ def _create_task_payload(body: dict, *, board=None):
             skills=body.get("skills") or None,
         )
         if requested_status:
-            _patch_task(conn, task_id, {"status": requested_status})
+            try:
+                _patch_task(conn, task_id, {"status": requested_status})
+            except Exception:
+                # The agent refused the initial transition (e.g. 'review'
+                # for a task that landed in todo/triage). The agent offers no
+                # single create+transition operation and its verbs can't run
+                # under an outer transaction, so undo the insert we just made
+                # -- never a task that an idempotency_key matched.
+                if not may_preexist and hasattr(kb, "delete_task"):
+                    kb.delete_task(conn, task_id)
+                raise
         return {"task": _task_dict(kb.get_task(conn, task_id)), "read_only": False}
+
+
+def _idempotent_task_may_exist(conn, idempotency_key) -> bool:
+    """True when create_task could return an EXISTING task for this key.
+
+    Mirrors the agent's own idempotency lookup. Any error counts as "may
+    exist" so the create path never deletes a task it did not insert.
+    """
+    try:
+        row = conn.execute(
+            "SELECT id FROM tasks WHERE idempotency_key = ? AND status != 'archived' LIMIT 1",
+            (idempotency_key,),
+        ).fetchone()
+    except Exception:
+        return True
+    return row is not None
+
+
+def _requested_status(kb, body: dict):
+    """Validate ``body['status']`` without writing anything.
+
+    Returns the normalised status, or ``None`` when the body sets no status.
+    Raises ValueError for unknown statuses, for the dispatcher-owned
+    'running' state, and for statuses this hermes-agent cannot transition to.
+    """
+    if "status" not in body or body.get("status") in (None, ""):
+        return None
+    status = _validate_status(body.get("status"))
+    if status == "running":
+        # The 'running' state is owned by the kanban dispatcher / claim
+        # protocol — entering it via raw UPDATE bypasses claim_lock,
+        # claim_expires, started_at, and worker_pid, which leaves the task
+        # in a state the dispatcher treats as "phantom claimed" and may
+        # reclaim or hide. Match the agent dashboard plugin's contract
+        # (plugins/kanban/dashboard/plugin_api.py update_task) by rejecting
+        # this transition with HTTP 400. Workers enter 'running' via
+        # kb.claim_task(); UI users should use the dispatcher nudge.
+        raise ValueError(
+            "Cannot set status to 'running' directly; use the dispatcher/claim path"
+        )
+    if status == "scheduled" and not hasattr(kb, "schedule_task"):
+        raise ValueError("status 'scheduled' is not supported by this hermes-agent")
+    if status == "review" and not hasattr(kb, "request_review"):
+        raise ValueError("status 'review' is not supported by this hermes-agent")
+    return status
 
 
 def _patch_task(conn, task_id: str, body: dict):
@@ -388,46 +465,63 @@ def _patch_task(conn, task_id: str, body: dict):
         except (TypeError, ValueError):
             raise ValueError("priority must be an integer")
 
-    for field, value in updates.items():
-        if hasattr(task, field):
-            try:
-                setattr(task, field, value)
-            except Exception:
-                pass
-    if updates:
-        assignments = ", ".join(f"{field} = ?" for field in updates)
-        conn.execute(f"UPDATE tasks SET {assignments} WHERE id = ?", [*updates.values(), task_id])
-        if hasattr(kb, "_append_event"):
-            kb._append_event(conn, task_id, "updated", {"fields": list(updates), "source": "webui"})
+    # Validate the WHOLE change before writing anything (R159): a rejected
+    # status must not leave a new title/assignee behind.
+    status = _requested_status(kb, body)
+    # A combined "assignee + review" patch names the reviewer: request_review
+    # must record the current implementer before the task is handed over, so
+    # the assignment is deferred to request_review (mirrors the agent
+    # dashboard plugin's update_task).
+    review_assignee_deferred = status == "review" and "assignee" in body
 
-    if "assignee" in body:
+    # The status transition is the step the agent may refuse based on the
+    # task's current state, so it runs first; field and assignee writes only
+    # happen once it succeeded. (The agent's structured verbs commit on their
+    # own and must not run under an outer transaction, so this ordering is
+    # what keeps a refused patch side-effect free.)
+    if status is not None:
+        _apply_status(kb, conn, task_id, status, body, review_assignee_deferred)
+
+    if "assignee" in body and not review_assignee_deferred:
         if not kb.assign_task(conn, task_id, body.get("assignee") or None):
             raise LookupError("task not found")
 
-    if "status" not in body or body.get("status") in (None, ""):
-        return
-    status = _validate_status(body.get("status"))
+    if updates:
+        txn = getattr(kb, "write_txn", None)
+        with (txn(conn) if txn is not None else contextlib.nullcontext()):
+            assignments = ", ".join(f"{field} = ?" for field in updates)
+            conn.execute(f"UPDATE tasks SET {assignments} WHERE id = ?", [*updates.values(), task_id])
+            if hasattr(kb, "_append_event"):
+                kb._append_event(conn, task_id, "updated", {"fields": list(updates), "source": "webui"})
+
+
+def _apply_status(kb, conn, task_id: str, status: str, body: dict, review_assignee_deferred: bool):
+    """Route a validated status change through the agent's structured verbs."""
     if status == "done":
         if not kb.complete_task(conn, task_id, result=body.get("result"), summary=body.get("summary")):
             raise LookupError("task not found")
     elif status == "blocked":
         if not kb.block_task(conn, task_id, reason=body.get("block_reason") or body.get("reason")):
             raise LookupError("task not found")
+    elif status == "scheduled":
+        if not kb.schedule_task(conn, task_id, reason=body.get("block_reason") or body.get("reason")):
+            raise RuntimeError("status transition to 'scheduled' not valid from current state")
+    elif status == "review":
+        # Structured review request (agent-owned transition): records the
+        # implementer/reviewer provenance and never counts as a block. This
+        # is an explicit human action, so it may override a live claim
+        # (force=True), matching the agent dashboard plugin.
+        reviewer = (body.get("assignee") or None) if review_assignee_deferred else None
+        ok = kb.request_review(
+            conn, task_id, summary=body.get("summary"), reviewer=reviewer, force=True,
+        )
+        if ok and review_assignee_deferred and not body.get("assignee"):
+            ok = kb.assign_task(conn, task_id, None)
+        if not ok:
+            raise RuntimeError("status transition to 'review' not valid from current state")
     elif status == "archived":
         if not kb.archive_task(conn, task_id):
             raise LookupError("task not found")
-    elif status == "running":
-        # The 'running' state is owned by the kanban dispatcher / claim
-        # protocol — entering it via raw UPDATE bypasses claim_lock,
-        # claim_expires, started_at, and worker_pid, which leaves the task
-        # in a state the dispatcher treats as "phantom claimed" and may
-        # reclaim or hide. Match the agent dashboard plugin's contract
-        # (plugins/kanban/dashboard/plugin_api.py update_task) by rejecting
-        # this transition with HTTP 400. Workers enter 'running' via
-        # kb.claim_task(); UI users should use the dispatcher nudge.
-        raise ValueError(
-            "Cannot set status to 'running' directly; use the dispatcher/claim path"
-        )
     elif status == "ready":
         # If the task is currently 'blocked', use the structured unblock
         # verb so the unblocked event fires. Otherwise it's a legitimate
@@ -437,9 +531,11 @@ def _patch_task(conn, task_id: str, body: dict):
         current = kb.get_task(conn, task_id)
         if not current:
             raise LookupError("task not found")
-        if current.status == "blocked":
+        if current.status in ("blocked", "scheduled"):
             if not kb.unblock_task(conn, task_id):
                 raise LookupError("task not found")
+        elif current.status == "review":
+            _reopen_review(kb, conn, task_id)
         else:
             if not _set_status_direct(conn, task_id, "ready"):
                 raise LookupError("task not found")
@@ -448,11 +544,29 @@ def _patch_task(conn, task_id: str, body: dict):
         # non-terminal columns. Uses the claim-aware helper that nulls out
         # claim_lock / claim_expires / worker_pid when leaving 'running'
         # and ends any active run with outcome='reclaimed'.
-        if not _set_status_direct(conn, task_id, status):
+        # "Changes requested" (review -> todo) goes through the agent's
+        # structured reopen instead, like the agent dashboard plugin.
+        current = kb.get_task(conn, task_id) if status == "todo" else None
+        if current is not None and current.status == "review":
+            _reopen_review(kb, conn, task_id)
+        elif not _set_status_direct(conn, task_id, status):
             raise LookupError("task not found")
     else:
-        # _validate_status guarantees we never reach here, but be defensive.
+        # _requested_status guarantees we never reach here ('running' is
+        # rejected there), but be defensive.
         raise ValueError(f"unknown status: {status}")
+
+
+def _reopen_review(kb, conn, task_id: str) -> None:
+    """Send a task in ``review`` back to the implementer ("changes requested").
+
+    Uses the agent's ``reopen_review_task`` (parent re-gating, stale-run
+    recovery, ``review_reopened`` event) instead of a raw status write.
+    """
+    if not hasattr(kb, "reopen_review_task"):
+        raise ValueError("reopening a review task is not supported by this hermes-agent")
+    if not kb.reopen_review_task(conn, task_id):
+        raise RuntimeError("could not reopen task from review")
 
 
 def _patch_task_payload(task_id: str, body: dict, *, board=None):
@@ -714,16 +828,32 @@ def _bulk_tasks_payload(body: dict, *, board=None):
     return {"results": results, "read_only": False}
 
 
-def _dispatch_payload(parsed):
-    """Trigger a single-pass kanban dispatcher run and return the dispatch result."""
-    board = _resolve_board(parsed)
+def _dispatch_payload(parsed, *, board=None):
+    """Trigger a single-pass kanban dispatcher run and return the dispatch result.
+
+    ``board`` is the slug the POST router already resolved (``?board=`` query
+    first, then the JSON body's ``board``). When the caller passes none we
+    fall back to the query param and finally to the agent's active board.
+
+    The board is resolved ONCE here and the same explicit slug is handed to
+    both the DB connection and ``dispatch_once``. ``dispatch_once`` derives
+    the dispatch lock, workspace root and the spawned worker's
+    ``HERMES_KANBAN_DB`` / ``HERMES_KANBAN_BOARD`` from its own ``board``
+    argument; omitting it made those fall back to the *current* board while
+    the claim was written to the requested board's DB, so a task could be
+    marked running on board B while its worker ran against board A.
+    """
     kb = _kb()
+    if board is None:
+        board = _resolve_board(parsed)
+    if board is None and hasattr(kb, "get_current_board"):
+        board = kb.get_current_board()
     dry_run = _bool_query(parsed, "dry_run", False)
     max_spawn = _int_query(parsed, "max", 8, minimum=1, maximum=100)
     if not hasattr(kb, "dispatch_once"):
         raise ValueError("dispatcher is unavailable")
     with _conn(board=board) as conn:
-        result = kb.dispatch_once(conn, dry_run=dry_run, max_spawn=max_spawn)
+        result = kb.dispatch_once(conn, dry_run=dry_run, max_spawn=max_spawn, board=board)
     if isinstance(result, dict):
         return result
     try:
@@ -1244,7 +1374,7 @@ def handle_kanban_post(handler, parsed, body) -> bool | None:
         board_b = _resolve_board_from_body(body)
         board = board_q if board_q is not None else board_b
         if path == "/api/kanban/dispatch":
-            return j(handler, _dispatch_payload(parsed)) or True
+            return j(handler, _dispatch_payload(parsed, board=board)) or True
         if path == "/api/kanban/tasks/bulk":
             return j(handler, _bulk_tasks_payload(body, board=board)) or True
         if path == "/api/kanban/tasks":
